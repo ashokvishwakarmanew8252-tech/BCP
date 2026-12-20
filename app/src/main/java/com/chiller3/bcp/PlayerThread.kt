@@ -2,12 +2,16 @@ package com.chiller3.bcp
 
 import android.content.Context
 import android.media.*
+import android.media.projection.MediaProjection
 import android.net.Uri
 import android.telecom.Call
 import android.util.Log
 
 /**
- * Plays back a sine wave to the telephony output device.
+ * Plays audio to the telephony output device.
+ *
+ * If live capture is turned on (see [CaptureState]), the phone's internal audio (YouTube, music,
+ * etc.) is sent to the other party. Otherwise, the audio file selected in the settings is played.
  *
  * @constructor Create a thread for audio playback. Note that the system only has a single telephony
  * output device. If multiple calls are active, unexpected behavior may occur.
@@ -80,6 +84,130 @@ class PlayerThread(
             .find { it.type == AudioDeviceInfo.TYPE_TELEPHONY }
             ?: throw Exception("No telephony output audio device found")
 
+        val projection = CaptureState.projection
+        if (projection != null) {
+            Log.i(tag, "Live capture is ON; sending internal audio to the call")
+            playLive(projection, telephonyOutput)
+        } else {
+            Log.i(tag, "Live capture is OFF; playing the selected audio file")
+            playFile(telephonyOutput)
+        }
+    }
+
+    /**
+     * Capture the phone's internal audio (everything playing in media/game/unknown usages) and
+     * write it to the telephony output device until [cancel] is called.
+     *
+     * Our own output track uses USAGE_VOICE_COMMUNICATION, which is not captured, so there is no
+     * feedback loop.
+     */
+    private fun playLive(projection: MediaProjection, telephonyOutput: AudioDeviceInfo) {
+        val sampleRate = LIVE_SAMPLE_RATE
+
+        val captureConfig = AudioPlaybackCaptureConfiguration.Builder(projection)
+            .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+            .addMatchingUsage(AudioAttributes.USAGE_GAME)
+            .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+            .build()
+
+        val inFormat = AudioFormat.Builder()
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .setSampleRate(sampleRate)
+            .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
+            .build()
+        val minInSize = AudioRecord.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_IN_STEREO,
+            AudioFormat.ENCODING_PCM_16BIT,
+        )
+        if (minInSize < 0) {
+            throw Exception("Failure when querying minimum capture buffer size: $minInSize")
+        }
+
+        val record = AudioRecord.Builder()
+            .setAudioFormat(inFormat)
+            .setBufferSizeInBytes(minInSize * 2)
+            .setAudioPlaybackCaptureConfig(captureConfig)
+            .build()
+
+        try {
+            if (record.state != AudioRecord.STATE_INITIALIZED) {
+                throw Exception("Audio capture failed to initialize")
+            }
+
+            val outFormat = AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(sampleRate)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                .build()
+            val minOutSize = AudioTrack.getMinBufferSize(
+                sampleRate,
+                AudioFormat.CHANNEL_OUT_STEREO,
+                AudioFormat.ENCODING_PCM_16BIT,
+            )
+            if (minOutSize < 0) {
+                throw Exception("Failure when querying minimum buffer size: $minOutSize")
+            }
+
+            val attributes = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                .build()
+            val audioTrack = AudioTrack.Builder()
+                .setBufferSizeInBytes(minOutSize * 2)
+                .setAudioAttributes(attributes)
+                .setAudioFormat(outFormat)
+                .build()
+
+            Log.d(tag, "Live AudioTrack format: ${audioTrack.format}")
+
+            try {
+                if (!audioTrack.setPreferredDevice(telephonyOutput)) {
+                    throw Exception("Failed to set preferred output device")
+                }
+
+                audioTrack.play()
+                if (audioTrack.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                    throw Exception("AudioTrack is in a bad state: ${audioTrack.playState}")
+                }
+
+                record.startRecording()
+                if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                    throw Exception("Audio capture is in a bad state: ${record.recordingState}")
+                }
+
+                try {
+                    val buffer = ByteArray(minInSize)
+
+                    while (!isCancelled) {
+                        val n = record.read(buffer, 0, buffer.size)
+                        if (n < 0) {
+                            throw Exception("Failed to read captured audio: $n")
+                        }
+
+                        if (n > 0) {
+                            val written = audioTrack.write(buffer, 0, n)
+                            if (written < 0) {
+                                throw Exception("Failed to write to audio track: $written")
+                            }
+                        }
+                    }
+                } finally {
+                    record.stop()
+                }
+            } finally {
+                audioTrack.stop()
+                audioTrack.release()
+            }
+        } finally {
+            record.release()
+        }
+    }
+
+    /**
+     * Play the selected audio file to the telephony output device until [cancel] is called or the
+     * file ends. This is the original BCP behavior.
+     */
+    private fun playFile(telephonyOutput: AudioDeviceInfo) {
         val audioFile = prefs.audioFile ?: throw Exception("No input file was selected")
         val extractor = openAudioFile(audioFile)
 
@@ -277,6 +405,7 @@ class PlayerThread(
 
     companion object {
         private const val TIMEOUT = 500L
+        private const val LIVE_SAMPLE_RATE = 48000
     }
 
     interface OnPlaybackCompletedListener {
